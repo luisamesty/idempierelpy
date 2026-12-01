@@ -8,9 +8,12 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.text.SimpleDateFormat;
 import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.logging.Level;
 
@@ -20,6 +23,7 @@ import org.compiere.model.MMessage;
 import org.compiere.model.MNote;
 import org.compiere.process.ProcessInfoParameter;
 import org.compiere.process.SvrProcess;
+import org.compiere.util.DB;
 import org.compiere.util.Env;
 import org.compiere.util.Msg;
 import org.compiere.util.Trx;
@@ -42,8 +46,12 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
     private IProcessUI processMonitor = null;
     private String paramMsg = "";
     private String fechasMsg = "";
-    
+
     private static final String EVENT_TS_EXPR = "COALESCE(datetime, (datetrx + timetrx))";
+    private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final int MAX_LIST_ITEMS = 500;
+
+    private final Map<String, Integer> assistUnitCache = new HashMap<>();
 
     @Override
     protected void prepare() {
@@ -60,7 +68,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 p_RefDateEnd = para.getParameterAsTimestamp();
             } else if ("IsScheduled".equals(paraName)) {
                 p_IsScheduled = para.getParameterAsBoolean();
-            } else if ("DBHost".equals(paraName) || "Host".equals(paraName) ) {
+            } else if ("DBHost".equals(paraName) || "Host".equals(paraName)) {
                 p_DBHost = para.getParameterAsString();
             } else if ("DBPort".equals(paraName) || "HostPort".equals(paraName)) {
                 p_DBPort = para.getParameterAsString();
@@ -68,7 +76,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 p_DBName = para.getParameterAsString();
             } else if ("DBUser".equals(paraName)) {
                 p_DBUser = para.getParameterAsString();
-            } else if ("DBPassword".equals(paraName) || "Password".equals(paraName) ) {
+            } else if ("DBPassword".equals(paraName) || "Password".equals(paraName)) {
                 p_DBPassword = para.getParameterAsString();
             } else {
                 log.log(Level.SEVERE, "Unknown Parameter: " + paraName);
@@ -102,12 +110,15 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 + " | Schedule=" + p_IsScheduled + "\r\n";
         log.warning(paramMsg);
     }
-    
+
     @Override
     protected String doIt() throws Exception {
         Properties ctx = getCtx();
         int rowsSaved = 0;
+        int insertedCount = 0;
+        int updatedCount = 0;
         int rowCount = 0;
+        List<String> processedList = new ArrayList<>();
 
         Calendar cal = Calendar.getInstance();
         cal.setTime(p_RefDateIni);
@@ -128,8 +139,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 + " | DateEnd=" + p_RefDateEnd
                 + "\r\n";
         log.warning(fechasMsg);
-        fechasMsg += fechasMsg;
-        
+
         String countSql = "SELECT COUNT(*) FROM ( "
                 + "SELECT DISTINCT ON (pin, event_ts) id "
                 + "FROM ( "
@@ -183,7 +193,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
 
             while (offset < rowCount) {
                 Trx trx = Trx.get(Trx.createTrxName("HikCentral_To_Row"), true);
-                List<MAMN_Payroll_Assist_Row> batchList = new ArrayList<>();
+                List<AssistEntry> batchEntries = new ArrayList<>();
                 int batchSavedCount = 0;
 
                 try {
@@ -199,6 +209,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                                 String pin = rs.getString("pin").trim();
                                 Timestamp eventTs = rs.getTimestamp("event_ts");
                                 String deviceName = rs.getString("device_name");
+                                String deviceSerialNo = rs.getString("device_serial_no");
                                 String readerName = rs.getString("reader_name");
                                 String personName = rs.getString("person_name");
                                 String direction = rs.getString("direction");
@@ -212,18 +223,40 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
 
                                 MAMN_Payroll_Assist_Row assistRow = buildAssistRow(
                                         ctx, p_AD_Client_ID, p_AD_Org_ID,
-                                        pin, eventTs, deviceName, readerName, personName, direction,
+                                        pin, eventTs, deviceName, deviceSerialNo, readerName, personName, direction,
                                         trx.getTrxName());
                                 if (assistRow != null) {
-                                    batchList.add(assistRow);
+                                    batchEntries.add(new AssistEntry(
+                                            assistRow, pin, personName, eventTs, deviceName, deviceSerialNo));
                                 }
                             }
                         }
                     }
 
-                    for (MAMN_Payroll_Assist_Row assistRow : batchList) {
-                        assistRow.saveEx();
+                    for (AssistEntry entry : batchEntries) {
+                        boolean isNewRecord = entry.row.is_new();
+                        entry.row.saveEx();
                         batchSavedCount++;
+                        if (isNewRecord) {
+                            insertedCount++;
+                        } else {
+                            updatedCount++;
+                        }
+
+                        if (processedList.size() < MAX_LIST_ITEMS) {
+                            String actionLabel = isNewRecord ? "INSERTADO (nuevo)" : "ACTUALIZADO (existente)";
+                            String cleanName = (entry.personName != null && !entry.personName.isBlank())
+                                    ? entry.personName.trim()
+                                    : "(Sin nombre)";
+                            String formattedTs = (entry.eventTs != null)
+                                    ? entry.eventTs.toLocalDateTime().format(TS_FMT)
+                                    : "-";
+                            String deviceLabel = formatDeviceLabel(entry.deviceName, entry.deviceSerialNo);
+
+                            processedList.add(String.format(
+                                    "- [%s] PIN: %s | Nombre: %s | Hora: %s | Dispositivo: %s",
+                                    actionLabel, entry.pin, cleanName, formattedTs, deviceLabel));
+                        }
                     }
 
                     trx.commit();
@@ -250,24 +283,82 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
             return Msg.getMsg(ctx, "ProcessFailed");
         }
 
-        String summary = paramMsg
-                + Msg.translate(ctx, "Row") + "(s) " + Msg.translate(ctx, "Updated") + "(s) = "
-                + String.format("%10s", rowsSaved) + "   "
-                + Msg.translate(ctx, "Row") + "(s) " + Msg.translate(ctx, "Total") + "(s) = "
-                + String.format("%10s", rowCount);
-
-        addLogIFNotScheduled(summary);
-        sendNotification(ctx, "N", summary);
-        log.warning("AMNImportHikCentralToRow - Notification:\r\n" + summary);
+        String listOutput = buildProcessedListOutput(
+                processedList, rowsSaved, insertedCount, updatedCount, rowCount);
+        writeProcessLog(listOutput);
+        sendNotification(ctx, "N", listOutput);
+        log.warning("MOLIImportHikCentralToRow - Marcajes procesados:\r\n" + listOutput);
 
         return "@Processed@ " + rowCount + " - @Updated@ " + rowsSaved;
+    }
+
+    private String buildProcessedListOutput(
+            List<String> items, int rowsSaved, int insertedCount, int updatedCount, int rowCount) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Marcajes guardados/actualizados: ").append(rowsSaved)
+          .append(" (Insertados: ").append(insertedCount)
+          .append(", Actualizados: ").append(updatedCount)
+          .append(") / Total leídos: ").append(rowCount).append("\r\n");
+
+        if (items.isEmpty()) {
+            sb.append("(No hubo registros nuevos ni pendientes de actualizar)\r\n");
+            return sb.toString();
+        }
+
+        for (String line : items) {
+            sb.append(line).append("\r\n");
+        }
+
+        if (rowsSaved > items.size()) {
+            sb.append("... y ").append(rowsSaved - items.size()).append(" registro(s) adicional(es).\r\n");
+        }
+        return sb.toString();
+    }
+
+    private String formatDeviceLabel(String deviceName, String deviceSerialNo) {
+        String name = (deviceName != null) ? deviceName.trim() : "";
+        String serial = (deviceSerialNo != null) ? deviceSerialNo.trim() : "";
+
+        if (!name.isEmpty() && !serial.isEmpty()) {
+            return name + " (" + serial + ")";
+        }
+        if (!name.isEmpty()) {
+            return name;
+        }
+        if (!serial.isEmpty()) {
+            return serial;
+        }
+        return "(Sin dispositivo)";
+    }
+
+    private static class AssistEntry {
+        final MAMN_Payroll_Assist_Row row;
+        final String pin;
+        final String personName;
+        final Timestamp eventTs;
+        final String deviceName;
+        final String deviceSerialNo;
+
+        AssistEntry(
+                MAMN_Payroll_Assist_Row row,
+                String pin,
+                String personName,
+                Timestamp eventTs,
+                String deviceName,
+                String deviceSerialNo) {
+            this.row = row;
+            this.pin = pin;
+            this.personName = personName;
+            this.eventTs = eventTs;
+            this.deviceName = deviceName;
+            this.deviceSerialNo = deviceSerialNo;
+        }
     }
 
     private Connection getHikCentralConnection() throws SQLException {
         try {
             Class.forName("org.postgresql.Driver");
         } catch (ClassNotFoundException e) {
-            // Si ya está registrado en DriverManager por otro bundle, intentamos conectar igual
             try {
                 DriverManager.registerDriver(new org.postgresql.Driver());
             } catch (Exception ignored) {
@@ -276,7 +367,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
         String url = "jdbc:postgresql://" + p_DBHost + ":" + p_DBPort + "/" + p_DBName;
         return DriverManager.getConnection(url, p_DBUser, p_DBPassword);
     }
-    
+
     private MAMN_Payroll_Assist_Row buildAssistRow(
             Properties ctx,
             int adClientId,
@@ -284,16 +375,16 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
             String pin,
             Timestamp eventTs,
             String deviceName,
+            String deviceSerialNo,
             String readerName,
             String personName,
             String direction,
-            String trxName) {
+            String trxName) throws Exception {
 
         if (pin == null || pin.isBlank() || eventTs == null) {
             return null;
         }
 
-        // Ventana de tiempo: mismo minuto (de :00.000 a :59.999999999)
         Timestamp minuteStart = Timestamp.valueOf(
                 eventTs.toLocalDateTime().withSecond(0).withNano(0));
         Timestamp minuteEnd = Timestamp.valueOf(
@@ -301,23 +392,65 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
 
         String existingSql = "SELECT AMN_Payroll_Assist_Row_ID FROM AMN_Payroll_Assist_Row "
                 + "WHERE AD_Client_ID=? AND AD_Org_ID=? AND PIN=? "
-                + "AND AMN_DateTime BETWEEN ? AND ?";
-        int existingId = org.compiere.util.DB.getSQLValue(
+                + "AND AMN_DateTime BETWEEN ? AND ? "
+                + "ORDER BY AMN_Payroll_Assist_Row_ID ASC";
+        int existingId = DB.getSQLValueEx(
                 trxName, existingSql, adClientId, adOrgId, pin, minuteStart, minuteEnd);
 
+        Timestamp dateTrx = Timestamp.valueOf(
+                eventTs.toLocalDateTime().toLocalDate().atStartOfDay());
+        int assistUnitId = resolveAssistUnitId(adClientId, deviceSerialNo, trxName);
+
         if (existingId > 0) {
-            // Ya existe un marcaje para este PIN dentro del mismo minuto: no lo duplicamos
-            return null;
+            MAMN_Payroll_Assist_Row existingRow = new MAMN_Payroll_Assist_Row(ctx, existingId, trxName);
+            boolean needsUpdate = false;
+
+            if (existingRow.getDateTrx() == null) {
+                existingRow.setDateTrx(dateTrx);
+                needsUpdate = true;
+            }
+            if (existingRow.getAMN_Payroll_Assist_Unit_ID() <= 0 && assistUnitId > 0) {
+                existingRow.setAMN_Payroll_Assist_Unit_ID(assistUnitId);
+                needsUpdate = true;
+            }
+            return needsUpdate ? existingRow : null;
         }
 
         MAMN_Payroll_Assist_Row row = new MAMN_Payroll_Assist_Row(ctx, 0, trxName);
+        row.set_ValueOfColumn("AD_Client_ID", adClientId);
         row.setAD_Org_ID(adOrgId);
         row.setIsActive(true);
         row.setPIN(pin);
         row.setAMN_DateTime(eventTs);
+        row.setDateTrx(dateTrx);
+        if (assistUnitId > 0) {
+            row.setAMN_Payroll_Assist_Unit_ID(assistUnitId);
+        }
         row.setIsVerified(false);
 
         return row;
+    }
+
+    private int resolveAssistUnitId(int adClientId, String deviceSerialNo, String trxName) throws Exception {
+        if (deviceSerialNo == null || deviceSerialNo.isBlank()) {
+            return 0;
+        }
+
+        String serialKey = deviceSerialNo.trim();
+        String cacheKey = adClientId + "|" + serialKey;
+        if (assistUnitCache.containsKey(cacheKey)) {
+            return assistUnitCache.get(cacheKey);
+        }
+
+        String sql = "SELECT AMN_Payroll_Assist_Unit_ID "
+                + "FROM AMN_Payroll_Assist_Unit "
+                + "WHERE AD_Client_ID=? AND IsActive='Y' AND TRIM(Value)=? "
+                + "ORDER BY AMN_Payroll_Assist_Unit_ID ASC";
+        int unitId = DB.getSQLValueEx(trxName, sql, adClientId, serialKey);
+        int resolved = Math.max(unitId, 0);
+
+        assistUnitCache.put(cacheKey, resolved);
+        return resolved;
     }
 
     private void sendNotification(Properties ctx, String notificationType, String notificationMessage) {
@@ -338,9 +471,15 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
         }
     }
 
-    private void addLogIFNotScheduled(String message) {
-        if (!p_IsScheduled) {
-            addLog(message);
+    private void writeProcessLog(String message) {
+        if (message == null || message.isEmpty()) {
+            return;
+        }
+        String[] lines = message.split("\\r?\\n");
+        for (String line : lines) {
+            if (!line.isEmpty()) {
+                addLog(line);
+            }
         }
     }
 }
