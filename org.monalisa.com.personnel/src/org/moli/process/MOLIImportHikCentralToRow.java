@@ -41,8 +41,9 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
     private String p_DBPort = "5432";
     private String p_DBName = "hikcentral";
     private String p_DBUser = "postgres";
-    private String p_DBPassword = "Sofi@2015"; //"PostgreSQL@2024MO";
-
+    private String p_DBPassword = "Sofi@2015";
+    private String p_SchedulerName = null;
+    
     private IProcessUI processMonitor = null;
     private String paramMsg = "";
     private String fechasMsg = "";
@@ -78,6 +79,8 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 p_DBUser = para.getParameterAsString();
             } else if ("DBPassword".equals(paraName) || "Password".equals(paraName)) {
                 p_DBPassword = para.getParameterAsString();
+            } else if ("SchedulerName".equals(paraName) || "SchedulerTag".equals(paraName)) {
+                p_SchedulerName = para.getParameterAsString();
             } else {
                 log.log(Level.SEVERE, "Unknown Parameter: " + paraName);
             }
@@ -107,7 +110,8 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 + " | DateIni=" + p_RefDateIni
                 + " | DateEnd=" + p_RefDateEnd
                 + " | HikCentralDB=" + p_DBHost + ":" + p_DBPort + "/" + p_DBName
-                + " | Schedule=" + p_IsScheduled + "\r\n";
+                + " | Schedule=" + p_IsScheduled
+                + " | Origen=" + getExecutionSourceLabel() + "\r\n";
         log.warning(paramMsg);
     }
 
@@ -206,7 +210,10 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                         try (ResultSet rs = pstmt.executeQuery()) {
                             while (rs.next()) {
                                 rowNumber++;
-                                String pin = rs.getString("pin").trim();
+                                String pin = normalizePin(rs.getString("pin"));
+                                if (pin.isEmpty()) {
+                                    continue;
+                                }
                                 Timestamp eventTs = rs.getTimestamp("event_ts");
                                 String deviceName = rs.getString("device_name");
                                 String deviceSerialNo = rs.getString("device_serial_no");
@@ -292,9 +299,22 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
         return "@Processed@ " + rowCount + " - @Updated@ " + rowsSaved;
     }
 
+    private String normalizePin(String pin) {
+        if (pin == null) {
+            return "";
+        }
+        String trimmed = pin.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        String withoutLeadingZeros = trimmed.replaceFirst("^0+(?!$)", "");
+        return withoutLeadingZeros.isEmpty() ? "0" : withoutLeadingZeros;
+    }
+
     private String buildProcessedListOutput(
             List<String> items, int rowsSaved, int insertedCount, int updatedCount, int rowCount) {
         StringBuilder sb = new StringBuilder();
+        sb.append("Origen ejecución: ").append(getExecutionSourceLabel()).append("\r\n");
         sb.append("Marcajes guardados/actualizados: ").append(rowsSaved)
           .append(" (Insertados: ").append(insertedCount)
           .append(", Actualizados: ").append(updatedCount)
@@ -331,6 +351,13 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
         return "(Sin dispositivo)";
     }
 
+    private String getExecutionSourceLabel() {
+        if (p_SchedulerName != null && !p_SchedulerName.isBlank()) {
+            return p_SchedulerName.trim();
+        }
+        return p_IsScheduled ? "Scheduler (sin etiqueta)" : "Manual";
+    }
+    
     private static class AssistEntry {
         final MAMN_Payroll_Assist_Row row;
         final String pin;
@@ -381,7 +408,8 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
             String direction,
             String trxName) throws Exception {
 
-        if (pin == null || pin.isBlank() || eventTs == null) {
+        String normalizedPin = normalizePin(pin);
+        if (normalizedPin.isEmpty() || eventTs == null) {
             return null;
         }
 
@@ -391,11 +419,12 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
                 eventTs.toLocalDateTime().withSecond(59).withNano(999_999_999));
 
         String existingSql = "SELECT AMN_Payroll_Assist_Row_ID FROM AMN_Payroll_Assist_Row "
-                + "WHERE AD_Client_ID=? AND AD_Org_ID=? AND PIN=? "
+                + "WHERE AD_Client_ID=? AND AD_Org_ID=? "
+                + "AND COALESCE(NULLIF(REGEXP_REPLACE(TRIM(PIN), '^0+(?!$)', ''), ''), '0') = ? "
                 + "AND AMN_DateTime BETWEEN ? AND ? "
                 + "ORDER BY AMN_Payroll_Assist_Row_ID ASC";
         int existingId = DB.getSQLValueEx(
-                trxName, existingSql, adClientId, adOrgId, pin, minuteStart, minuteEnd);
+                trxName, existingSql, adClientId, adOrgId, normalizedPin, minuteStart, minuteEnd);
 
         Timestamp dateTrx = Timestamp.valueOf(
                 eventTs.toLocalDateTime().toLocalDate().atStartOfDay());
@@ -405,6 +434,10 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
             MAMN_Payroll_Assist_Row existingRow = new MAMN_Payroll_Assist_Row(ctx, existingId, trxName);
             boolean needsUpdate = false;
 
+            if (!normalizedPin.equals(existingRow.getPIN())) {
+                existingRow.setPIN(normalizedPin);
+                needsUpdate = true;
+            }
             if (existingRow.getDateTrx() == null) {
                 existingRow.setDateTrx(dateTrx);
                 needsUpdate = true;
@@ -420,7 +453,7 @@ public class MOLIImportHikCentralToRow extends SvrProcess {
         row.set_ValueOfColumn("AD_Client_ID", adClientId);
         row.setAD_Org_ID(adOrgId);
         row.setIsActive(true);
-        row.setPIN(pin);
+        row.setPIN(normalizedPin);
         row.setAMN_DateTime(eventTs);
         row.setDateTrx(dateTrx);
         if (assistUnitId > 0) {
